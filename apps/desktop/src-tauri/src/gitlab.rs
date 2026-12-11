@@ -70,10 +70,15 @@ impl Project {
     /// A path GitLab answered with, relative to the host, made absolute. Avatars
     /// and job links come back as `/uploads/…` and `/group/p/-/jobs/1`.
     pub(crate) fn absolute(&self, path: &str) -> String {
+        let scheme = scheme(HOSTS.held.lock().unwrap().as_ref().map(|(_, hosts)| hosts), &self.host);
+        self.absolute_over(scheme, path)
+    }
+
+    fn absolute_over(&self, scheme: &str, path: &str) -> String {
         if path.starts_with("http://") || path.starts_with("https://") {
             path.to_string()
         } else {
-            format!("{}://{}{path}", scheme(&self.host), self.host)
+            format!("{scheme}://{}{path}", self.host)
         }
     }
 }
@@ -178,14 +183,13 @@ impl HostCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Hosts>,
     {
-        let arrived = self.generation();
         if let Some(hosts) = self.fresh() {
             return hosts;
         }
         let _one = self.refresh.lock().await;
         // A forget clears what is held, so a reading still here was kept in
         // this caller's generation or a later one.
-        if let Some(hosts) = self.fresh().filter(|_| self.generation() >= arrived) {
+        if let Some(hosts) = self.fresh() {
             return hosts;
         }
         let started = self.generation();
@@ -413,8 +417,8 @@ fn parse_auth_status(text: &str) -> Hosts {
 
 /// `http` for a host glab calls over plain http, else `https`, off the last
 /// reading of `glab auth status`; a link GitLab answers host-relative takes it.
-fn scheme(host: &str) -> &'static str {
-    let http = HOSTS.held.lock().unwrap().as_ref().is_some_and(|(_, hosts)| hosts.http.iter().any(|h| h.eq_ignore_ascii_case(host)));
+fn scheme(hosts: Option<&Hosts>, host: &str) -> &'static str {
+    let http = hosts.is_some_and(|hosts| hosts.http.iter().any(|h| h.eq_ignore_ascii_case(host)));
     if http { "http" } else { "https" }
 }
 
@@ -483,10 +487,12 @@ fn quiet(command: &mut Command) {
 /// Forgets the hosts and every checkout's forge, for `recheck_gh`: a reader
 /// pressing it has usually just installed glab or signed in.
 pub fn forget() {
+    // glab first, or a refresh starting between the two finds the old miss
+    // and holds "no glab" for another 30s.
+    binpath::forget_glab();
     HOSTS.forget();
     FORGES.lock().unwrap().clear();
     NO_MERGE_CHECKS.lock().unwrap().clear();
-    binpath::forget_glab();
 }
 
 /// Whether `host` is GitLab by its name alone: gitlab.com, or a host named
@@ -2059,15 +2065,15 @@ mod tests {
     /// reaches over plain http is linked over http too, issue rows included.
     #[test]
     fn a_relative_link_takes_the_hosts_own_scheme() {
+        // Never through the process-wide reading, which other tests fill.
         let p = Project { host: "gitlab.plain-http.test".into(), path: "a/b".into() };
-        assert_eq!(p.absolute("/uploads/1.png"), "https://gitlab.plain-http.test/uploads/1.png");
-        let before = HOSTS.held.lock().unwrap().replace((
-            Instant::now(),
-            Hosts { read: true, http: vec!["gitlab.plain-http.test".into()], ..Default::default() },
-        ));
-        assert_eq!(p.absolute("/uploads/1.png"), "http://gitlab.plain-http.test/uploads/1.png");
+        let plain = Hosts { read: true, http: vec!["Gitlab.Plain-Http.test".into()], ..Default::default() };
+        assert_eq!(scheme(None, &p.host), "https");
+        assert_eq!(scheme(Some(&Hosts::default()), &p.host), "https");
+        assert_eq!(scheme(Some(&plain), &p.host), "http");
+        assert_eq!(p.absolute_over("http", "/uploads/1.png"), "http://gitlab.plain-http.test/uploads/1.png");
+        assert_eq!(p.absolute_over("http", "https://cdn.test/1.png"), "https://cdn.test/1.png");
         assert_eq!(p.absolute("https://cdn.test/1.png"), "https://cdn.test/1.png");
-        *HOSTS.held.lock().unwrap() = before;
         assert_eq!(encode("acme/my app+x"), "acme%2Fmy%20app%2Bx");
     }
 
